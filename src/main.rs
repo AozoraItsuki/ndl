@@ -49,6 +49,9 @@ enum Cmd {
         /// Index stream yang diunduh (default 0)
         #[arg(long, default_value = "0")]
         stream: usize,
+        /// Jumlah koneksi paralel (default 8)
+        #[arg(short = 'j', long, default_value = "8")]
+        threads: usize,
     },
 }
 
@@ -102,7 +105,17 @@ fn output_path(output: &Option<PathBuf>, title: &str, stream_url: &str) -> PathB
     }
 }
 
-fn download_cmd(f: &Fetcher, _cfg: &ResolveConfig, cli: &Cli, url: String, ffmpeg: Option<String>, output: Option<PathBuf>, stream: usize) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn download_cmd(
+    f: &std::sync::Arc<client::Fetcher>,
+    _cfg: &ResolveConfig,
+    cli: &Cli,
+    url: String,
+    ffmpeg: Option<String>,
+    output: Option<PathBuf>,
+    stream: usize,
+    threads: usize,
+) -> Result<()> {
     let ep = parse::parse_episode(&f.get_text(&url)?, &url)?;
     let mut ep = ep;
     resolve_streams(f, &mut ep);
@@ -119,8 +132,8 @@ fn download_cmd(f: &Fetcher, _cfg: &ResolveConfig, cli: &Cli, url: String, ffmpe
         })?;
         download::fetch_hls(&ff, stream_url, &out, &url)?;
     } else {
-        let referer = ep.streams.get(stream).map(|s| s.as_str()).unwrap_or(&url);
-        download::fetch_file(f, stream_url, &out, referer)?;
+        let referer = ep.streams.get(stream).map(|s| s.as_str()).unwrap_or(&url).to_string();
+        download::fetch_file_fast(f, stream_url, &out, &referer, threads)?;
     }
     println!("{}", out.display());
     let _ = cli;
@@ -129,7 +142,7 @@ fn download_cmd(f: &Fetcher, _cfg: &ResolveConfig, cli: &Cli, url: String, ffmpe
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let f = Fetcher::new()?;
+    let f = std::sync::Arc::new(Fetcher::new()?);
     let cfg = resolve_config(&cli);
     let out = match &cli.cmd {
         Cmd::Latest { page } => {
@@ -155,8 +168,8 @@ fn main() -> Result<()> {
             let ep = if cli.direct { resolve_links(&f, &cfg, ep) } else { ep };
             serde_json::to_value(ep)?
         }
-        Cmd::Download { url, ffmpeg, output, stream } => {
-            return download_cmd(&f, &cfg, &cli, url.clone(), ffmpeg.clone(), output.clone(), *stream);
+        Cmd::Download { url, ffmpeg, output, stream, threads } => {
+            return download_cmd(&f, &cfg, &cli, url.clone(), ffmpeg.clone(), output.clone(), *stream, *threads);
         }
     };
     println!("{}", serde_json::to_string_pretty(&out)?);

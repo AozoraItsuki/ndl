@@ -67,7 +67,7 @@ nekopoi --direct download <URL-EPISODE> -o ./out
 nekopoi --direct download <URL> --ffmpeg /usr/bin/ffmpeg --stream 2 -o out.mp4
 ```
 
-Flag: `--ffmpeg` (auto dari PATH kalau kosong), `-o/--output` (default `./downloads`), `--stream` (index, default 0). HLS diunduh lewat ffmpeg, file langsung lewat HTTP.
+Flag: `--ffmpeg` (auto dari PATH kalau kosong), `-o/--output` (default `./downloads`), `--stream` (index, default 0), `-j/--threads` (koneksi paralel, default 8). HLS diunduh lewat ffmpeg; file biasa diunduh paralel via HTTP Range (progress di stderr).
 
 Stream player yang didukung: `streamasia.live` (HLS), DoodStream-family (`my3cloud.com`, `playmogo.com`), StreamTape-family (`stmpoi.com`, `embed-*.html`). Host yang menolak TLS fingerprint rustls otomatis di-fetch ulang lewat `curl`.
 
