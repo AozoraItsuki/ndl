@@ -195,6 +195,7 @@ pub fn parse_episode(html: &str, page_url: &str) -> Result<EpisodeDetail> {
         title,
         url: page_url.to_string(),
         streams,
+        stream_direct: Vec::new(),
         downloads,
     })
 }

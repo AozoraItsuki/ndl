@@ -45,6 +45,14 @@ fn resolve_config(cli: &Cli) -> ResolveConfig {
 }
 
 fn resolve_links(f: &Fetcher, cfg: &ResolveConfig, mut ep: models::EpisodeDetail) -> models::EpisodeDetail {
+    for stream in &ep.streams {
+        match resolve::resolve_stream(f, stream) {
+            Ok(Some(d)) => ep.stream_direct.push(d),
+            Ok(None) => eprintln!("stream unresolved: {stream}"),
+            Err(e) => eprintln!("stream {stream}: {e}"),
+        }
+        resolve::polite_delay();
+    }
     for row in &mut ep.downloads {
         for link in &mut row.links {
             match resolve::resolve(f, cfg, &link.url) {

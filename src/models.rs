@@ -61,6 +61,8 @@ pub struct EpisodeDetail {
     pub title: String,
     pub url: String,
     pub streams: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stream_direct: Vec<String>,
     pub downloads: Vec<DownloadRow>,
 }
 

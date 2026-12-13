@@ -151,6 +151,73 @@ fn flaresolverr_get(endpoint: &str, url: &str) -> Result<String> {
     Ok(v["solution"]["response"].as_str().unwrap_or_default().to_string())
 }
 
+/// Resolve a player iframe url to a direct stream url (m3u8/mp4).
+///
+/// Supports streamasia.live (HLS master via /api/tg-stream) and
+/// DoodStream-style hosts (my3cloud.com: /pass_md5 token -> mp4).
+pub fn resolve_stream(f: &Fetcher, embed_url: &str) -> Result<Option<String>> {
+    let u = url::Url::parse(embed_url)?;
+    let host = u.host_str().unwrap_or_default().to_string();
+    let html = f.get_text(embed_url)?;
+
+    match host.as_str() {
+        "streamasia.live" => {
+            // <iframe src="/player/?...&src=%2Fapi%2Ftg-stream...">
+            let iframe_src = extract_attr(&html, "iframe", "src")
+                .or_else(|| extract_attr(&html, "source", "src"));
+            let Some(src) = iframe_src else { return Ok(None) };
+            let joined = u.join(&src)?.to_string();
+            let parsed = url::Url::parse(&joined)?;
+            let inner = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "src")
+                .map(|(_, v)| v.to_string());
+            let Some(inner) = inner else { return Ok(None) };
+            let stream_url = format!("https://{host}{inner}");
+            let master = f.get_text_with(&stream_url, &[("Referer", embed_url)])?;
+            // First variant line that is a url.
+            for line in master.lines() {
+                let l = line.trim();
+                if !l.is_empty() && !l.starts_with('#') {
+                    return Ok(Some(url::Url::parse(&stream_url)?.join(l)?.to_string()));
+                }
+            }
+            Ok(None)
+        }
+        _ => {
+            // DoodStream-style: /pass_md5/<hash>/<token>
+            static PASS: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(/pass_md5/[^"'\s]+)"#).unwrap());
+            static TOKEN: Lazy<Regex> = Lazy::new(|| Regex::new(r#"token=([^&"'\s]+)"#).unwrap());
+            let Some(cap) = PASS.captures(&html) else { return Ok(None) };
+            let pass_url = u.join(&cap[1])?.to_string();
+            let base = f.get_text_with(&pass_url, &[("Referer", embed_url)])?;
+            let Some(tok) = TOKEN.captures(&html) else { return Ok(None) };
+            let token = &tok[1];
+            let expiry = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let rand: String = (0..10).map(|_| random_char()).collect();
+            Ok(Some(format!("{base}{rand}?token={token}&expiry={expiry}")))
+        }
+    }
+}
+
+fn random_char() -> char {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    CHARS[nanos % CHARS.len()] as char
+}
+
+fn extract_attr(html: &str, tag: &str, attr: &str) -> Option<String> {
+    let re = Regex::new(&format!(r#"<{tag}[^>]*{attr}="([^"]+)""#)).ok()?;
+    re.captures(html).map(|c| c[1].to_string())
+}
+
 /// Direct file urls derivable from a host page url alone (APIs).
 pub fn direct_from_host_url(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
@@ -159,12 +226,31 @@ pub fn direct_from_host_url(url: &str) -> Option<String> {
 
     match host {
         "pixeldrain.com" => {
-            // /u/<id> or /l/<id>
+            // /u/<id> = file, /l/<id> = list (needs page parse)
+            if segs.first().copied() == Some("u") {
+                Some(format!("https://pixeldrain.com/api/file/{}?download", segs.get(1)?))
+            } else {
+                None
+            }
+        }
+        "krakenfiles.com" => {
+            // /view/<id>/file.mp4
             let id = segs.get(1)?;
-            Some(format!("https://pixeldrain.com/api/file/{id}?download"))
+            Some(format!("https://krakenfiles.com/download/{id}"))
+        }
+        "buzzheavier.com" => {
+            // /<id> or /<id>/name ; direct download needs ?download
+            let id = segs.first()?;
+            Some(format!("https://buzzheavier.com/{id}/download"))
+        }
+        "mp4upload.com" => {
+            // /embed-<id>.html or /<id> ; needs page parse for mp4
+            let raw = segs.first()?;
+            let id = raw.trim_start_matches("embed-").trim_end_matches(".html");
+            Some(format!("https://mp4upload.com/embed-{id}.html"))
         }
         "gofile.io" => {
-            // /d/<contentId> needs API token; left to direct_from_page.
+            // /d/<contentId> needs a token; leave to page parse
             None
         }
         _ => None,
@@ -172,14 +258,19 @@ pub fn direct_from_host_url(url: &str) -> Option<String> {
 }
 
 fn direct_from_page(html: &str) -> Option<String> {
-    static RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r#""(?:link|downloadUrl|fileUrl|url)"\s*:\s*"(https?://[^"]+\.(?:mp4|mkv|avi))""#).unwrap()
+    static MP4: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#""(?:link|downloadUrl|fileUrl|video_url|src|file)"\s*:\s*"(https?://[^"]+\.(?:mp4|mkv|avi|webm)[^"]*)""#).unwrap()
     });
-    if let Some(c) = RE.captures(html) {
+    if let Some(c) = MP4.captures(html) {
+        return Some(c.get(1).unwrap().as_str().replace("\\/", "/"));
+    }
+    static SRC: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<(?:source|video)[^>]+src="(https?://[^"]+)""#).unwrap());
+    if let Some(c) = SRC.captures(html) {
         return Some(c.get(1).unwrap().as_str().to_string());
     }
-    static SRC: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<source[^>]+src="(https?://[^"]+)""#).unwrap());
-    SRC.captures(html).map(|c| c.get(1).unwrap().as_str().to_string())
+    // mp4upload stores the file url in a JS assignment: player.src({... "src": "..." })
+    static MP4U: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(https?://[a-z0-9]+\.mp4upload\.com[:/][^"'\s]+\.mp4)"#).unwrap());
+    MP4U.captures(html).map(|c| c.get(1).unwrap().as_str().to_string())
 }
 
 /// Small politeness delay for host pages.
