@@ -102,7 +102,7 @@ fn output_path(output: &Option<PathBuf>, title: &str, stream_url: &str) -> PathB
     }
 }
 
-fn download_cmd(f: &Fetcher, cfg: &ResolveConfig, cli: &Cli, url: String, ffmpeg: Option<String>, output: Option<PathBuf>, stream: usize) -> Result<()> {
+fn download_cmd(f: &Fetcher, _cfg: &ResolveConfig, cli: &Cli, url: String, ffmpeg: Option<String>, output: Option<PathBuf>, stream: usize) -> Result<()> {
     let ep = parse::parse_episode(&f.get_text(&url)?, &url)?;
     let mut ep = ep;
     resolve_streams(f, &mut ep);

@@ -158,49 +158,151 @@ fn flaresolverr_get(endpoint: &str, url: &str) -> Result<String> {
 pub fn resolve_stream(f: &Fetcher, embed_url: &str) -> Result<Option<String>> {
     let u = url::Url::parse(embed_url)?;
     let host = u.host_str().unwrap_or_default().to_string();
+    let origin = format!("{}://{}", u.scheme(), host);
     let html = f.get_text(embed_url)?;
 
-    match host.as_str() {
-        "streamasia.live" => {
-            // <iframe src="/player/?...&src=%2Fapi%2Ftg-stream...">
-            let iframe_src = extract_attr(&html, "iframe", "src")
-                .or_else(|| extract_attr(&html, "source", "src"));
-            let Some(src) = iframe_src else { return Ok(None) };
-            let joined = u.join(&src)?.to_string();
-            let parsed = url::Url::parse(&joined)?;
-            let inner = parsed
-                .query_pairs()
-                .find(|(k, _)| k == "src")
-                .map(|(_, v)| v.to_string());
-            let Some(inner) = inner else { return Ok(None) };
-            let stream_url = format!("https://{host}{inner}");
-            let master = f.get_text_with(&stream_url, &[("Referer", embed_url)])?;
-            // First variant line that is a url.
-            for line in master.lines() {
-                let l = line.trim();
-                if !l.is_empty() && !l.starts_with('#') {
-                    return Ok(Some(url::Url::parse(&stream_url)?.join(l)?.to_string()));
-                }
+    // 1) DoodStream family: /pass_md5/<hash>/<token> -> base + token + expiry
+    if let Some(d) = dood_resolve(f, &u, &html, embed_url)? {
+        return Ok(Some(d));
+    }
+
+    // 2) streamasia: player page with ?src=/api/tg-stream -> HLS master
+    if host == "streamasia.live" {
+        return streamasia_resolve(f, &u, &html, embed_url);
+    }
+
+    // 3) StreamTape family: hidden #videolink or token/m + POST /dl
+    if let Some(d) = streamtape_resolve(f, &origin, &u, &html, embed_url)? {
+        return Ok(Some(d));
+    }
+
+    // 4) Generic: any iframe/source/media url embedded in the page
+    if let Some(src) = extract_attr(&html, "iframe", "src")
+        .or_else(|| extract_attr(&html, "source", "src"))
+        .or_else(|| extract_src_like(&html))
+    {
+        let abs = u.join(&src)?.to_string();
+        if abs != embed_url {
+            if let Some(d) = direct_from_page(&html) {
+                return Ok(Some(abs_or(&u, &d)));
             }
-            Ok(None)
-        }
-        _ => {
-            // DoodStream-style: /pass_md5/<hash>/<token>
-            static PASS: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(/pass_md5/[^"'\s]+)"#).unwrap());
-            static TOKEN: Lazy<Regex> = Lazy::new(|| Regex::new(r#"token=([^&"'\s]+)"#).unwrap());
-            let Some(cap) = PASS.captures(&html) else { return Ok(None) };
-            let pass_url = u.join(&cap[1])?.to_string();
-            let base = f.get_text_with(&pass_url, &[("Referer", embed_url)])?;
-            let Some(tok) = TOKEN.captures(&html) else { return Ok(None) };
-            let token = &tok[1];
-            let expiry = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let rand: String = (0..10).map(|_| random_char()).collect();
-            Ok(Some(format!("{base}{rand}?token={token}&expiry={expiry}")))
+            return Ok(Some(abs));
         }
     }
+    if let Some(d) = direct_from_page(&html) {
+        return Ok(Some(abs_or(&u, &d)));
+    }
+    Ok(None)
+}
+
+fn abs_or(base: &url::Url, s: &str) -> String {
+    base.join(s).map(|u| u.to_string()).unwrap_or_else(|_| s.to_string())
+}
+
+fn dood_resolve(
+    f: &Fetcher,
+    u: &url::Url,
+    html: &str,
+    referer: &str,
+) -> Result<Option<String>> {
+    static PASS: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(/pass_md5/[^"'\s]+)"#).unwrap());
+    static TOKEN: Lazy<Regex> = Lazy::new(|| Regex::new(r#"token=([^&"'\s]+)"#).unwrap());
+    let Some(cap) = PASS.captures(html) else { return Ok(None) };
+    let Some(tok) = TOKEN.captures(html) else { return Ok(None) };
+    let pass_url = u.join(&cap[1])?.to_string();
+    let base = f.get_text_with(&pass_url, &[("Referer", referer)])?;
+    let base = base.trim();
+    if !base.starts_with("http") {
+        return Ok(None);
+    }
+    let expiry = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let rand: String = (0..10).map(|_| random_char()).collect();
+    Ok(Some(format!("{base}{rand}?token={}&expiry={expiry}", &tok[1])))
+}
+
+fn streamasia_resolve(
+    f: &Fetcher,
+    u: &url::Url,
+    html: &str,
+    referer: &str,
+) -> Result<Option<String>> {
+    let Some(src) = extract_attr(html, "iframe", "src").or_else(|| extract_attr(html, "source", "src"))
+    else {
+        return Ok(None);
+    };
+    let joined = u.join(&src)?.to_string();
+    let parsed = url::Url::parse(&joined)?;
+    let Some(inner) = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "src")
+        .map(|(_, v)| v.to_string())
+    else {
+        return Ok(None);
+    };
+    let stream_url = format!("https://{}{inner}", parsed.host_str().unwrap_or("streamasia.live"));
+    let master = f.get_text_with(&stream_url, &[("Referer", referer)])?;
+    for line in master.lines() {
+        let l = line.trim();
+        if !l.is_empty() && !l.starts_with('#') {
+            return Ok(Some(url::Url::parse(&stream_url)?.join(l)?.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// StreamTape family (embed-<id>.html or /e/<id>).
+fn streamtape_resolve(
+    f: &Fetcher,
+    origin: &str,
+    u: &url::Url,
+    html: &str,
+    referer: &str,
+) -> Result<Option<String>> {
+    static VIDEO_LINK: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"id="videolink"[^>]*>\s*(https?://[^<\s]+)"#).unwrap());
+    static TOKEN_IN: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"id="token"[^>]*value="([^"]+)""#).unwrap());
+    static M_IN: Lazy<Regex> = Lazy::new(|| Regex::new(r#"id="m"[^>]*value="([^"]+)""#).unwrap());
+
+    if let Some(c) = VIDEO_LINK.captures(html) {
+        return Ok(Some(c[1].to_string()));
+    }
+    let (Some(tok), Some(m)) = (TOKEN_IN.captures(html), M_IN.captures(html)) else {
+        return Ok(None);
+    };
+    let m = m[1].chars().skip(3).take(5).collect::<String>();
+    let form = vec![("id".to_string(), tok[1].to_string()), ("m".to_string(), m)];
+    let body = f.post_form_text(&format!("{origin}/dl"), &form, &[("Referer", referer)])?;
+    let body = body.trim();
+    if body.starts_with("http") {
+        return Ok(Some(body.to_string()));
+    }
+    // Fallback: build the get_video url from the embed id.
+    let id = embed_id(u);
+    if id.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!("{origin}/get_video?id={id}&stream=1")))
+}
+
+fn embed_id(u: &url::Url) -> String {
+    let segs: Vec<&str> = u.path_segments().map(|s| s.collect()).unwrap_or_default();
+    for s in segs {
+        let s = s.trim_start_matches("embed-").trim_end_matches(".html");
+        if !s.is_empty() && s != "e" && s != "embed" {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_src_like(html: &str) -> Option<String> {
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#""(?:file|src|hls|video_url)"\s*:\s*"(https?://[^"]+)""#).unwrap());
+    RE.captures(html).map(|c| c[1].to_string())
 }
 
 fn random_char() -> char {
