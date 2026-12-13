@@ -45,15 +45,15 @@ jobs:
       - name: Build
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --manifest-path nekopoi/Cargo.toml --target ${{ matrix.target }}
+            cross build --release --target ${{ matrix.target }}
           else
-            cargo build --release --manifest-path nekopoi/Cargo.toml --target ${{ matrix.target }}
+            cargo build --release --target ${{ matrix.target }}
           fi
 
       - name: Package
         run: |
           mkdir -p dist
-          cp nekopoi/target/${{ matrix.target }}/release/nekopoi dist/nekopoi-${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/nekopoi dist/nekopoi-${{ matrix.target }}
           cd dist && tar czf nekopoi-${{ matrix.target }}.tar.gz nekopoi-${{ matrix.target }}
 
       - name: Upload artifact
