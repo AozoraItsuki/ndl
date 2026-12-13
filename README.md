@@ -60,6 +60,15 @@ ouo.io dilindungi Cloudflare managed challenge (403 "Just a moment..."). Pure Ru
 
 Alur resolver: shortener → halaman form (`_csrfToken` + `data`) → POST → host page → direct media URL.
 
+## Download
+
+```bash
+nekopoi --direct download <URL-EPISODE> -o ./out
+nekopoi --direct download <URL> --ffmpeg /usr/bin/ffmpeg --stream 2 -o out.mp4
+```
+
+Flag: `--ffmpeg` (auto dari PATH kalau kosong), `-o/--output` (default `./downloads`), `--stream` (index, default 0). HLS diunduh lewat ffmpeg, file langsung lewat HTTP.
+
 ## GitHub Actions
 
 `.github/workflows/build.yml`:
